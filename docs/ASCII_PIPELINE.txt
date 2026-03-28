@@ -1,0 +1,370 @@
+================================================================================
+                    PIPELINE СТРУКТУРЫ ПРОЕКТА
+================================================================================
+
+1. ОБЩАЯ АРХИТЕКТУРА
+================================================================================
+
+    [Клиент/Браузер]
+           |
+           | HTTP Request
+           ▼
+    [FastAPI Application]
+           |
+           ├─── [Auth Router] (/auth/*)
+           │         │
+           │         ├─── POST /auth/register
+           │         ├─── POST /auth/login
+           │         ├─── POST /auth/refresh
+           │         └─── POST /auth/logout
+           │
+           └─── [Users Router] (/users/*)
+                     │
+                     ├─── GET /users/me
+                     └─── GET /users/{id}
+                     │
+                     │
+    [Pydantic Schemas] (Валидация данных)
+           │
+           ▼
+    [Repositories Layer]
+           │
+           ├─── UserRepository
+           ├─── SessionRepository
+           ├─── ProductRepository
+           ├─── OrderRepository
+           └─── VerificationRepository
+           │
+           ▼
+    [BaseRepository] (CRUD операции)
+           │
+           ▼
+    [AsyncSession] (SQLAlchemy)
+           │
+           ▼
+    [AsyncEngine] (Connection Pool)
+           │
+           ▼
+    [PostgreSQL Database]
+
+
+2. ПРОЦЕСС РЕГИСТРАЦИИ (POST /auth/register)
+================================================================================
+
+    [Клиент]
+      │ POST /auth/register {email, password, nickname}
+      ▼
+    [FastAPI]
+      │ Валидация RegisterRequest
+      ▼
+    [Auth Router]
+      │ Проверка существования пользователя
+      ▼
+    [UserRepository.get_by_field("email")]
+      │
+      ├─── Пользователь существует → [HTTP 400] → [Клиент]
+      │
+      └─── Пользователь не существует
+            │
+            ├─── [Хеширование пароля] (bcrypt)
+            ├─── [Создание User объекта]
+            ├─── [Сохранение в БД] (user_repo.add)
+            │
+            ├─── [Генерация токенов] (access_token, refresh_token)
+            ├─── [Хеширование токенов] (bcrypt)
+            ├─── [Создание Session объекта]
+            ├─── [Сохранение Session] (session_repo.add)
+            │
+            ├─── [Установка cookies] (access_token, refresh_token)
+            └─── [Возврат LoginResponse] → [Клиент]
+
+
+3. ПРОЦЕСС ВХОДА (POST /auth/login)
+================================================================================
+
+    [Клиент]
+      │ POST /auth/login {email, password}
+      ▼
+    [FastAPI]
+      │ Валидация LoginRequest
+      ▼
+    [Auth Router]
+      │ Поиск пользователя
+      ▼
+    [UserRepository.get_by_field("email")]
+      │
+      ├─── Пользователь не найден → [HTTP 401] → [Клиент]
+      │
+      └─── Пользователь найден
+            │
+            ├─── [Проверка пароля] (user.password == login_data.password)
+            │
+            ├─── Пароль неверный → [HTTP 401] → [Клиент]
+            │
+            └─── Пароль верный
+                  │
+                  ├─── [Генерация токенов]
+                  ├─── [Хеширование токенов]
+                  ├─── [Создание Session]
+                  ├─── [Сохранение Session]
+                  ├─── [Установка cookies]
+                  └─── [Возврат LoginResponse] → [Клиент]
+
+
+4. ПОЛУЧЕНИЕ ТЕКУЩЕГО ПОЛЬЗОВАТЕЛЯ (GET /users/me)
+================================================================================
+
+    [Клиент]
+      │ GET /users/me (с access_token в cookie)
+      ▼
+    [FastAPI]
+      │
+      ▼
+    [Users Router]
+      │ Dependency: get_current_user
+      ▼
+    [SessionRepository.get_by_token(access_token)]
+      │
+      ├─── Сессия не найдена → [HTTP 401] → [Клиент]
+      │
+      └─── Сессия найдена
+            │
+            ├─── [Проверка срока действия] (expire_at < now)
+            │
+            ├─── Срок истек → [HTTP 401] → [Клиент]
+            │
+            └─── Срок действителен
+                  │
+                  ▼
+            [UserRepository.get(session.user_id)]
+                  │
+                  ├─── Пользователь не найден → [HTTP 404] → [Клиент]
+                  │
+                  └─── Пользователь найден
+                        │
+                        └─── [Возврат {nickname, email}] → [Клиент]
+
+
+5. ОБНОВЛЕНИЕ ТОКЕНА (POST /auth/refresh)
+================================================================================
+
+    [Клиент]
+      │ POST /auth/refresh (с refresh_token в cookie)
+      ▼
+    [FastAPI]
+      │
+      ▼
+    [Auth Router]
+      │ Извлечение refresh_token из cookie
+      ▼
+    [SessionRepository.get_by_refresh_token(refresh_token)]
+      │
+      ├─── Сессия не найдена → [HTTP 401] → [Клиент]
+      │
+      └─── Сессия найдена
+            │
+            ├─── [Проверка срока действия]
+            │
+            ├─── Срок истек → [HTTP 401] → [Клиент]
+            │
+            └─── Срок действителен
+                  │
+                  ├─── [Генерация новых токенов]
+                  ├─── [Хеширование новых токенов]
+                  ├─── [Обновление Session] (session_repo.update)
+                  ├─── [Установка новых cookies]
+                  └─── [Возврат LoginResponse] → [Клиент]
+
+
+6. СТРУКТУРА БАЗЫ ДАННЫХ
+================================================================================
+
+    USER
+    ├─── id (UUID, PK)
+    ├─── email (string, unique, indexed)
+    ├─── phone (string, unique)
+    ├─── password (string, hashed)
+    ├─── nickname (string)
+    ├─── avatar (string, optional)
+    ├─── is_email_verified (bool)
+    ├─── flags (int)
+    ├─── created_at (datetime)
+    └─── updated_at (datetime, optional)
+         │
+         ├─── has many → SESSION
+         ├─── has many → PRODUCT
+         ├─── has many → ORDER
+         └─── has many → VERIFICATION
+
+    SESSION
+    ├─── id (int, PK)
+    ├─── token (string, hashed) ⚠️ НЕТ ИНДЕКСА
+    ├─── refresh (string, hashed) ⚠️ НЕТ ИНДЕКСА
+    ├─── user_id (UUID, FK) ⚠️ НЕТ ИНДЕКСА
+    ├─── created_at (datetime)
+    └─── expire_at (datetime)
+
+    PRODUCT
+    ├─── id (int, PK)
+    ├─── title (string)
+    ├─── body (string)
+    ├─── price (int, optional)
+    ├─── status (enum: ACTIVE, DISABLED, OUT_OF_STOCK)
+    ├─── user_id (UUID, FK) ⚠️ НЕТ ИНДЕКСА
+    └─── created_at (datetime)
+
+    ORDER
+    ├─── id (int, PK)
+    ├─── status (enum: PENDING, CREATED, ACCEPTED, IN_TRANSIT, DELIVERED)
+    ├─── user_id (UUID, FK) ⚠️ НЕТ ИНДЕКСА
+    ├─── created_at (datetime)
+    └─── many-to-many → PRODUCT (через OrderProductLink)
+
+    VERIFICATION
+    ├─── id (int, PK)
+    ├─── type (enum: EMAIL, PASSWORD_RESET)
+    ├─── token (string)
+    └─── user_id (UUID, FK)
+
+
+7. УЗКИЕ МЕСТА ПРОИЗВОДИТЕЛЬНОСТИ
+================================================================================
+
+    🔴 КРИТИЧЕСКИЕ:
+    
+    1. Поиск по токенам без индексов
+       - Session.token - O(n) вместо O(log n)
+       - Session.refresh - O(n) вместо O(log n)
+       - Время: может быть очень долго при большом количестве сессий
+    
+    2. Синхронное хеширование (блокирует event loop)
+       - bcrypt.hashpw() - 10-15ms блокировки
+       - bcrypt.checkpw() - 5-10ms блокировки
+       - Влияет на все параллельные запросы
+    
+    3. Последовательные запросы к БД
+       - В get_current_user: сначала сессия, потом пользователь
+       - Можно выполнить параллельно через asyncio.gather
+    
+    4. Поиск по хешированным токенам
+       - Токен из cookie не хеширован, но поиск идет по хешированному полю
+       - Нужно хешировать каждый токен перед поиском = очень медленно
+    
+    🟡 СРЕДНИЕ:
+    
+    5. Отсутствие кеширования
+       - Каждый запрос идет в БД
+       - Сессии можно кешировать в Redis
+    
+    6. Нет connection pooling настроек
+       - Дефолтные настройки могут быть неоптимальны
+
+
+8. ВАРИАНТЫ ОПТИМИЗАЦИИ
+================================================================================
+
+    ПАРАЛЛЕЛЬНАЯ ОБРАБОТКА:
+    
+    Было:
+        session = await session_repo.get_by_token(token)
+        user = await user_repo.get(session.user_id)
+    
+    Стало:
+        session, user = await asyncio.gather(
+            session_repo.get_by_token(token),
+            user_repo.get(user_id)  # если user_id известен заранее
+        )
+    
+    АСИНХРОННОЕ ХЕШИРОВАНИЕ:
+    
+    Было:
+        hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
+    
+    Стало:
+        hashed = await asyncio.to_thread(
+            bcrypt.hashpw,
+            password.encode(),
+            bcrypt.gensalt()
+        )
+    
+    КЕШИРОВАНИЕ:
+    
+    Добавить Redis для кеширования сессий:
+        @cache(ttl=3600)
+        async def get_session(token: str):
+            return await session_repo.get_by_token(token)
+    
+    ИНДЕКСЫ:
+    
+    CREATE INDEX idx_session_token ON session(token);
+    CREATE INDEX idx_session_refresh ON session(refresh);
+    CREATE INDEX idx_session_user_id ON session(user_id);
+    CREATE INDEX idx_product_user_id ON product(user_id);
+    CREATE INDEX idx_order_user_id ON "order"(user_id);
+    CREATE INDEX idx_session_expire_at ON session(expire_at);
+
+
+9. ВРЕМЕННАЯ ДИАГРАММА ОБРАБОТКИ ЗАПРОСА /auth/login
+================================================================================
+
+    Время (мс)    Операция
+    ──────────────────────────────────────────────────────────────
+    0             Получение HTTP запроса
+    2             Валидация LoginRequest
+    4             Поиск пользователя в БД ────────────────┐
+    24            (20ms)                                   │
+    24            Проверка пароля (синхронно) ────────┐    │
+    39            (15ms блокирует event loop)         │    │
+    39            Генерация токенов                   │    │
+    40            Хеширование токенов ────────────┐   │    │
+    50            (10ms блокирует)                │   │    │
+    50            Сохранение сессии в БД ─────┐   │   │    │
+    65            (15ms)                      │   │    │    │
+    65            Установка cookies            │   │    │    │
+    67            Отправка ответа              │   │    │    │
+    ─────────────────────────────────────────┴───┴────┴────┘
+    
+    Общее время: ~67ms
+    Блокирующие операции: ~25ms (37% времени)
+
+
+10. АРХИТЕКТУРА СЛОЕВ
+================================================================================
+
+    ┌─────────────────────────────────────────────┐
+    │  Presentation Layer                        │
+    │  FastAPI Routes                            │
+    │  HTTP Endpoints                            │
+    └──────────────────┬──────────────────────────┘
+                       │
+    ┌──────────────────▼──────────────────────────┐
+    │  Application Layer                          │
+    │  Router Handlers                            │
+    │  Бизнес-логика                              │
+    │  Pydantic Schemas (валидация)               │
+    └──────────────────┬──────────────────────────┘
+                       │
+    ┌──────────────────▼──────────────────────────┐
+    │  Domain Layer                               │
+    │  SQLModel Models                            │
+    │  User, Session, Product, Order              │
+    └──────────────────┬──────────────────────────┘
+                       │
+    ┌──────────────────▼──────────────────────────┐
+    │  Data Access Layer                          │
+    │  Repositories                               │
+    │  BaseRepository (CRUD)                      │
+    └──────────────────┬──────────────────────────┘
+                       │
+    ┌──────────────────▼──────────────────────────┐
+    │  Infrastructure Layer                       │
+    │  AsyncEngine                                │
+    │  Connection Pool                            │
+    │  PostgreSQL                                 │
+    └─────────────────────────────────────────────┘
+
+
+================================================================================
+                        КОНЕЦ ДОКУМЕНТА
+================================================================================
+
